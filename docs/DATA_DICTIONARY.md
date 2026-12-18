@@ -52,11 +52,7 @@ This document is the authoritative data dictionary for the Lumina PostgreSQL dat
 24. [account_threshold_changes](#24-account_threshold_changes)
 25. [account_state_history](#25-account_state_history)
 26. [effects](#26-effects)
-27. [admin_operations](#27-admin_operations)
-28. [api_usage](#28-api_usage)
-29. [backfill_progress](#29-backfill_progress)
-30. [contract_deployments](#30-contract_deployments)
-31. [indexer_cursors](#31-indexer_cursors)
+27. [trades](#27-trades)
 
 ---
 
@@ -499,69 +495,30 @@ Horizon effects: what each operation did to each account it touched (one payment
 
 ---
 
-### 27. `admin_operations`
-Audit log of administrative commands executed against the indexer (e.g. manual resets, cursor adjustments). Each row records one command invocation, its arguments, outcome, and timestamp.
+### 27. `trades`
+Executed DEX trades from Horizon's `/trades` endpoint (#200). Recorded from trades directly, not derived from operations, because one path payment or offer can cross several offers and produce several trades. Indexed by asset pair, by base or counter account, and by time.
 
 | Column | Type | Nullable | Default | Units / Format | Source | Description |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `id` | `BIGSERIAL` | No (PK) | Auto-inc | Integer ID | Internal | Primary key identifier. |
-| `network` | `TEXT` | No | None | Text name | Internal | Network the command was executed against (e.g. `'mainnet'`, `'testnet'`). |
-| `command` | `TEXT` | No | None | Command name | Internal | Name of the administrative command invoked. |
-| `arguments` | `JSONB` | No | None | JSONB Object | Internal | Key-value parameters supplied to the command. |
-| `success` | `BOOLEAN` | No | None | Boolean | Internal | Whether the command completed successfully (`true`) or failed (`false`). |
-| `details` | `TEXT` | Yes | None | Free text | Internal | Additional diagnostic output or error message from the command execution. |
-| `executed_at` | `TIMESTAMPTZ` | No | `NOW()` | ISO 8601 UTC | Internal | Timestamp when the command was executed. |
-
----
-
-### 28. `api_usage`
-Per-request telemetry log for API key usage. Each row records one GraphQL request, enabling per-key rate analysis and performance monitoring.
-
-| Column | Type | Nullable | Default | Units / Format | Source | Description |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `id` | `BIGSERIAL` | No (PK) | Auto-inc | Integer ID | Internal | Primary key identifier. |
-| `key_id` | `INTEGER` | Yes (FK) | None | Integer ID | Internal | Reference to `api_keys.id`; `NULL` if the request was unauthenticated. |
-| `operation_name` | `TEXT` | Yes | None | GraphQL operation name | API request | Name of the GraphQL operation executed (e.g. `'getAccount'`). |
-| `response_time_ms` | `INTEGER` | Yes | None | Milliseconds | Internal | Wall-clock time taken to process and respond to the request. |
-| `created_at` | `TIMESTAMPTZ` | No | `NOW()` | ISO 8601 UTC | Internal | Timestamp when the request was recorded. |
-| `network` | `TEXT` | No | `'mainnet'` | Text name | Internal | Network identifier. |
-
----
-
-### 29. `backfill_progress`
-Tracks the state of historical backfill jobs that re-index a range of ledgers. One row per `(network, start_ledger, end_ledger)` range.
-
-| Column | Type | Nullable | Default | Units / Format | Source | Description |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `network` | `TEXT` | No (PK) | None | Text name | Internal | Network identifier. |
-| `start_ledger` | `BIGINT` | No (PK) | None | Ledger sequence | Internal | First ledger in the backfill range (inclusive). |
-| `end_ledger` | `BIGINT` | No (PK) | None | Ledger sequence | Internal | Last ledger in the backfill range (inclusive). |
-| `current_ledger` | `BIGINT` | No | None | Ledger sequence | Internal | Most recently processed ledger; starts at `start_ledger - 1` before work begins. |
-| `completed_at` | `TIMESTAMPTZ` | Yes | None | ISO 8601 UTC | Internal | Timestamp when the backfill finished; `NULL` while in progress. |
-| `updated_at` | `TIMESTAMPTZ` | No | `NOW()` | ISO 8601 UTC | Internal | Timestamp of most recent progress update. |
-
----
-
-### 30. `contract_deployments`
-Records Soroban smart contract deployments, capturing the deployer, WASM hash, and ledger at which each contract was deployed.
-
-| Column | Type | Nullable | Default | Units / Format | Source | Description |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `network` | `TEXT` | No (PK) | None | Text name | Internal | Network identifier. |
-| `contract_id` | `TEXT` | No (PK) | None | Contract address (`C...`) | Soroban RPC | Address of the deployed contract. |
-| `deployer` | `TEXT` | No | None | Stellar address (`G...`) or contract address (`C...`) | Soroban RPC | Account or contract that deployed this contract. |
-| `wasm_hash` | `TEXT` | No | None | 64-char Hex SHA-256 | Soroban RPC | Hash of the uploaded WASM bytecode that backs this contract. |
-| `deployed_ledger` | `INTEGER` | No | None | Ledger sequence | Soroban RPC | Ledger sequence in which the contract was deployed. |
-| `deployed_at` | `TIMESTAMPTZ` | No | `NOW()` | ISO 8601 UTC | Internal | Timestamp when the deployment row was recorded. |
-
----
-
-### 31. `indexer_cursors`
-Persistent cursor positions for each indexer worker. Each row stores how far a given worker (`purpose`) has advanced on a given `network`, enabling crash recovery and resume.
-
-| Column | Type | Nullable | Default | Units / Format | Source | Description |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `network` | `TEXT` | No (PK) | None | Text name | Internal | Network identifier. |
-| `purpose` | `TEXT` | No (PK) | None | String enum | Internal | Worker role: `'forward'`, `'backfill'`, or `'events'`. |
-| `cursor` | `BIGINT` | No | None | Ledger sequence | Internal | Last successfully processed ledger sequence for this worker. |
-| `updated_at` | `TIMESTAMPTZ` | No | `NOW()` | ISO 8601 UTC | Internal | Timestamp when the cursor was last advanced. |
+| `id` | `TEXT` | No (PK) | None | Horizon trade id | Horizon (`id`) | Trade identifier. |
+| `paging_token` | `TEXT` | No | None | Opaque string | Horizon (`paging_token`) | Horizon's paging token for the trade. |
+| `ledger_close_time` | `TIMESTAMPTZ` | No | None | ISO 8601 UTC | Horizon (`ledger_close_time`) | When the ledger containing the trade closed. |
+| `trade_type` | `TEXT` | No | `'orderbook'` | String enum | Horizon (`trade_type`) | Trade kind, such as `'orderbook'` or `'liquidity_pool'`. |
+| `base_account` | `TEXT` | No | None | Stellar address (`G...`) | Horizon (`base_account`) | Account on the base side of the trade. |
+| `base_amount` | `NUMERIC(20, 7)` | No | None | Base asset units | Horizon (`base_amount`) | Amount of the base asset traded. |
+| `base_asset_type` | `TEXT` | No | None | Asset type string | Horizon (`base_asset_type`) | `'native'`, `'credit_alphanum4'` or `'credit_alphanum12'`. |
+| `base_asset_code` | `TEXT` | Yes | None | Asset code | Horizon (`base_asset_code`) | Base asset code; null for the native asset. |
+| `base_asset_issuer` | `TEXT` | Yes | None | Stellar address (`G...`) | Horizon (`base_asset_issuer`) | Base asset issuer; null for the native asset. |
+| `base_offer_id` | `TEXT` | Yes | None | String Integer | Horizon (`base_offer_id`) | Offer on the base side, if an offer was matched. |
+| `counter_account` | `TEXT` | Yes | None | Stellar address (`G...`) | Horizon (`counter_account`) | Account on the counter side, if any. |
+| `counter_amount` | `NUMERIC(20, 7)` | No | None | Counter asset units | Horizon (`counter_amount`) | Amount of the counter asset traded. |
+| `counter_asset_type` | `TEXT` | No | None | Asset type string | Horizon (`counter_asset_type`) | Asset type of the counter asset. |
+| `counter_asset_code` | `TEXT` | Yes | None | Asset code | Horizon (`counter_asset_code`) | Counter asset code; null for the native asset. |
+| `counter_asset_issuer` | `TEXT` | Yes | None | Stellar address (`G...`) | Horizon (`counter_asset_issuer`) | Counter asset issuer; null for the native asset. |
+| `counter_offer_id` | `TEXT` | Yes | None | String Integer | Horizon (`counter_offer_id`) | Offer on the counter side, if an offer was matched. |
+| `base_is_seller` | `BOOLEAN` | Yes | None | Boolean | Horizon (`base_is_seller`) | Whether the base account was the seller. |
+| `price_n` | `BIGINT` | Yes | None | Integer numerator | Horizon (`price.n`) | Numerator of the price fraction, counter per base. |
+| `price_d` | `BIGINT` | Yes | None | Integer denominator | Horizon (`price.d`) | Denominator of the price fraction. |
+| `price` | `NUMERIC(20, 7)` | Yes | None | Counter units per base unit | Horizon (`price`) | Decimal price of the trade. |
+| `network` | `TEXT` | No (PK) | `'mainnet'` | Text name | Internal | Network identifier. |
+| `indexed_at` | `TIMESTAMPTZ` | No | `NOW()` | ISO 8601 UTC | Internal | Wall-clock time the row was written. |
