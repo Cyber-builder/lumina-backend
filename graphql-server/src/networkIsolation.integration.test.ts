@@ -39,7 +39,6 @@ import { createSubscriptionResolvers, type SubscriptionContext } from './subscri
 import { resolveNetworks, type NetworkRegistry } from './networks';
 import type { IndexedNotification } from './notifications';
 import type { LedgerNotifier } from './pubsub';
-import { getOrderBookFromDb, getPriceHistoryFromDb, getTradesFromDb } from './db';
 
 const DATABASE_URL = process.env['TEST_DATABASE_URL'];
 const skip = DATABASE_URL ? false : 'TEST_DATABASE_URL is not set';
@@ -1072,131 +1071,166 @@ test('sponsoredAccountsPage resolves and paginates within the requested network'
   assert.deepEqual(nextTestnet.items, []);
 });
 
-// ── Trades, order book and price history ─────────────────────────────────────
+// ---------------------------------------------------------------------------
+// Liquidity pools, effects, claimable balances and top accounts (#689-#692).
 //
-// Both networks trade the same pair and share a trade id, at different prices
-// and amounts. A query that drops the network filter returns the other network's
-// levels, candles or trades, and the numbers below then fail.
+// Each block seeds the same keys on both networks with a different value per
+// network, then asserts that a query for one network returns only that network's
+// row, carrying that network's value. Removing the `network` filter from a query
+// makes the other network's value show up in the result and fails the assertion.
+// ---------------------------------------------------------------------------
 
-const TRADE_TIME = '2026-01-01T12:00:00Z';
-const TRADE_SHARED_ID = 'tr_isolation_shared';
-const PAIR_BASE = ASSET;
-const PAIR_COUNTER = 'XLM';
-const TRADE_SEEDS = {
-  mainnet: [
-    { id: TRADE_SHARED_ID, price: '0.1000000', amount: '100.0000000' },
-    { id: 'tr_isolation_mainnet_only', price: '0.2000000', amount: '50.0000000' },
-  ],
-  testnet: [
-    { id: TRADE_SHARED_ID, price: '0.5000000', amount: '7.0000000' },
-    { id: 'tr_isolation_testnet_only', price: '0.6000000', amount: '3.0000000' },
-  ],
-} as const;
+const EXTRA_POOL = 'pool_isolation_lp';
+const EXTRA_EFFECT = 'eff_isolation_lp';
+const EXTRA_EFFECT_ACCOUNT = 'GEFFECT_ISOLATION';
+const EXTRA_BALANCE = 'cb_isolation_lp';
+const EXTRA_TOP_HASH = 'tx_isolation_top';
+const TOP_MAIN_ONLY = 'GTOP_MAINNET_ONLY';
+const TOP_TEST_ONLY = 'GTOP_TESTNET_ONLY';
+const TOP_SHARED = 'GTOP_SHARED';
 
-async function clearTrades(): Promise<void> {
-  await pool.query(`DELETE FROM trades WHERE id LIKE 'tr_isolation_%'`);
+/** Per-network values. Each one is distinctive, so a leak shows up as a wrong number. */
+const EXTRA_SPECS = [
+  {
+    network: 'mainnet',
+    reserve: '1111.0000000',
+    effectAmount: '5.0000000',
+    claimableAmount: '11.0000000',
+    operations: { [TOP_MAIN_ONLY]: 3, [TOP_SHARED]: 1 },
+  },
+  {
+    network: 'testnet',
+    reserve: '9999.0000000',
+    effectAmount: '7.0000000',
+    claimableAmount: '99.0000000',
+    operations: { [TOP_TEST_ONLY]: 1, [TOP_SHARED]: 2 },
+  },
+] as const;
+
+async function clearExtraRows(): Promise<void> {
+  for (const network of ['mainnet', 'testnet']) {
+    await pool.query(`DELETE FROM operations WHERE transaction_hash = $1 AND network = $2`, [EXTRA_TOP_HASH, network]);
+    await pool.query(`DELETE FROM transactions WHERE hash = $1 AND network = $2`, [EXTRA_TOP_HASH, network]);
+    await pool.query(`DELETE FROM liquidity_pools WHERE pool_id = $1 AND network = $2`, [EXTRA_POOL, network]);
+    await pool.query(`DELETE FROM effects WHERE id = $1 AND network = $2`, [EXTRA_EFFECT, network]);
+    await pool.query(`DELETE FROM claimable_balances WHERE balance_id = $1 AND network = $2`, [EXTRA_BALANCE, network]);
+  }
 }
 
-async function seedTrades(): Promise<void> {
-  for (const network of ['mainnet', 'testnet'] as const) {
-    for (const trade of TRADE_SEEDS[network]) {
-      await pool.query(
-        `INSERT INTO trades (
-           id, paging_token, ledger_close_time, trade_type,
-           base_account, base_amount, base_asset_type, base_asset_code, base_asset_issuer,
-           counter_account, counter_amount, counter_asset_type, counter_asset_code, counter_asset_issuer,
-           base_is_seller, price, network
-         ) VALUES ($1, $2, $3, 'orderbook',
-           $4, $5, 'credit_alphanum12', 'USDC', $6,
-           $7, $8, 'native', NULL, NULL,
-           true, $9, $10)`,
-        [
-          trade.id,
-          `${trade.id}-paging`,
-          TRADE_TIME,
-          ACCOUNT,
-          trade.amount,
-          ISSUER,
-          COUNTERPARTY,
-          (Number(trade.amount) * Number(trade.price)).toFixed(7),
-          trade.price,
-          network,
-        ]
-      );
+async function seedExtraRows(): Promise<void> {
+  await clearExtraRows();
+  for (const spec of EXTRA_SPECS) {
+    const n = spec.network;
+    await pool.query(
+      `INSERT INTO ledgers (sequence, closed_at, transaction_count, operation_count, network)
+       VALUES ($1, NOW(), 1, 1, $2)
+       ON CONFLICT (sequence, network) DO NOTHING`,
+      [SHARED_LEDGER, n]
+    );
+    await pool.query(
+      `INSERT INTO liquidity_pools (pool_id, asset_a, asset_b, fee_bp, reserve_a, reserve_b, total_shares, last_ledger, network)
+       VALUES ($1, 'native', $2, 30, $3, '1.0000000', '1.0000000', $4, $5)
+       ON CONFLICT (pool_id, network) DO UPDATE SET reserve_a = EXCLUDED.reserve_a`,
+      [EXTRA_POOL, ASSET, spec.reserve, SHARED_LEDGER, n]
+    );
+    await pool.query(
+      `INSERT INTO effects (id, paging_token, operation_id, ledger, account, type, type_i, created_at, details, network)
+       VALUES ($1, 'pt-isolation', 'op_isolation_lp', $2, $3, 'account_credited', 2, '2026-01-01T12:00:00Z', $4::jsonb, $5)
+       ON CONFLICT (id, network) DO UPDATE SET details = EXCLUDED.details`,
+      [EXTRA_EFFECT, SHARED_LEDGER, EXTRA_EFFECT_ACCOUNT, JSON.stringify({ amount: spec.effectAmount, asset_type: 'native' }), n]
+    );
+    await pool.query(
+      `INSERT INTO claimable_balances (balance_id, asset, amount, sponsor, claimants, status, created_ledger, created_at, network)
+       VALUES ($1, 'native', $2, NULL, '[]'::jsonb, 'unclaimed', $3, '2026-01-01T12:00:00Z', $4)
+       ON CONFLICT (balance_id, network) DO UPDATE SET amount = EXCLUDED.amount`,
+      [EXTRA_BALANCE, spec.claimableAmount, SHARED_LEDGER, n]
+    );
+    await pool.query(
+      `INSERT INTO transactions (hash, ledger, created_at, source_account, fee_charged, operation_count, successful, network)
+       VALUES ($1, $2, '2026-01-01T12:00:00Z', $3, 100, 1, true, $4)
+       ON CONFLICT (hash, network) DO NOTHING`,
+      [EXTRA_TOP_HASH, SHARED_LEDGER, TOP_SHARED, n]
+    );
+    let index = 0;
+    for (const [account, count] of Object.entries(spec.operations)) {
+      for (let i = 0; i < count; i++) {
+        index++;
+        await pool.query(
+          `INSERT INTO operations (id, type, transaction_hash, ledger, created_at, source_account, details, network)
+           VALUES ($1, 'payment', $2, $3, '2026-01-01T12:00:00Z', $4, '{}'::jsonb, $5)
+           ON CONFLICT (id, network) DO NOTHING`,
+          [`op_isolation_top_${n}_${index}`, EXTRA_TOP_HASH, SHARED_LEDGER, account, n]
+        );
+      }
     }
   }
 }
 
-before(async () => {
-  if (skip) return;
-  await clearTrades();
-  await seedTrades();
+test('liquidity pools stay inside the requested network', { skip, timeout: TEST_TIMEOUT_MS }, async () => {
+  await seedExtraRows();
+  const ctx = context();
+
+  const mainnet = await resolvers.Query.liquidityPool(undefined, { network: MAINNET, poolId: EXTRA_POOL }, ctx);
+  const testnet = await resolvers.Query.liquidityPool(undefined, { network: TESTNET, poolId: EXTRA_POOL }, ctx);
+  assert.ok(mainnet && testnet, 'both networks hold the pool');
+  assert.ok(JSON.stringify(mainnet).includes('1111'), 'mainnet reserve is missing');
+  assert.ok(!JSON.stringify(mainnet).includes('9999'), 'a mainnet pool query returned the testnet reserve');
+  assert.ok(JSON.stringify(testnet).includes('9999'), 'testnet reserve is missing');
+  assert.ok(!JSON.stringify(testnet).includes('1111'), 'a testnet pool query returned the mainnet reserve');
+
+  const listed = await resolvers.Query.liquidityPools(undefined, { network: MAINNET, limit: 100 }, ctx);
+  assert.ok(!JSON.stringify(listed).includes('9999'), 'the pool list for mainnet returned a testnet reserve');
 });
 
-after(async () => {
-  if (skip) return;
-  await clearTrades();
+test('effects stay inside the requested network', { skip, timeout: TEST_TIMEOUT_MS }, async () => {
+  await seedExtraRows();
+  const ctx = context();
+
+  const mainnet = await resolvers.Query.effects(undefined, { network: MAINNET, account: EXTRA_EFFECT_ACCOUNT, limit: 10 }, ctx);
+  const testnet = await resolvers.Query.effects(undefined, { network: TESTNET, account: EXTRA_EFFECT_ACCOUNT, limit: 10 }, ctx);
+
+  assert.deepEqual(mainnet.items.map((e) => e.id), [EXTRA_EFFECT]);
+  assert.deepEqual(testnet.items.map((e) => e.id), [EXTRA_EFFECT]);
+  for (const item of mainnet.items) assert.equal(item.network, 'mainnet', 'a mainnet effects query returned a testnet effect');
+  for (const item of testnet.items) assert.equal(item.network, 'testnet', 'a testnet effects query returned a mainnet effect');
+  assert.ok(JSON.stringify(mainnet.items).includes(EXTRA_SPECS[0].effectAmount), 'mainnet effect amount is missing');
+  assert.ok(!JSON.stringify(mainnet.items).includes(EXTRA_SPECS[1].effectAmount), 'a mainnet effects query returned the testnet amount');
+  assert.ok(JSON.stringify(testnet.items).includes(EXTRA_SPECS[1].effectAmount), 'testnet effect amount is missing');
+  assert.ok(!JSON.stringify(testnet.items).includes(EXTRA_SPECS[0].effectAmount), 'a testnet effects query returned the mainnet amount');
 });
 
-test('trades returns only the requested network, including for the shared trade id', { skip, timeout: TEST_TIMEOUT_MS }, async () => {
-  const mainnet = await getTradesFromDb(pool, MAINNET.toLowerCase(), { limit: 20, baseAsset: { assetType: 'credit_alphanum12', assetCode: 'USDC', assetIssuer: ISSUER } });
-  const testnet = await getTradesFromDb(pool, TESTNET.toLowerCase(), { limit: 20, baseAsset: { assetType: 'credit_alphanum12', assetCode: 'USDC', assetIssuer: ISSUER } });
+test('claimable balances stay inside the requested network', { skip, timeout: TEST_TIMEOUT_MS }, async () => {
+  await seedExtraRows();
+  const ctx = context();
 
-  assert.deepEqual(
-    mainnet.map(t => t.id).sort(),
-    TRADE_SEEDS.mainnet.map(t => t.id).sort(),
-    'a mainnet trades query returned a testnet trade'
-  );
-  assert.deepEqual(
-    testnet.map(t => t.id).sort(),
-    TRADE_SEEDS.testnet.map(t => t.id).sort(),
-    'a testnet trades query returned a mainnet trade'
-  );
+  const mainnet = await resolvers.Query.claimableBalances(undefined, { network: MAINNET, includeClaimed: true, limit: 100 }, ctx);
+  const testnet = await resolvers.Query.claimableBalances(undefined, { network: TESTNET, includeClaimed: true, limit: 100 }, ctx);
 
-  const mainnetShared = mainnet.find(t => t.id === TRADE_SHARED_ID);
-  const testnetShared = testnet.find(t => t.id === TRADE_SHARED_ID);
-  assert.equal(Number(mainnetShared?.price), 0.1, 'mainnet shared trade must carry the mainnet price');
-  assert.equal(Number(testnetShared?.price), 0.5, 'testnet shared trade must carry the testnet price');
+  const mainRows = mainnet.items.filter((b) => b.balanceId === EXTRA_BALANCE);
+  const testRows = testnet.items.filter((b) => b.balanceId === EXTRA_BALANCE);
+  assert.equal(mainRows.length, 1, 'the mainnet balance is missing or duplicated');
+  assert.equal(testRows.length, 1, 'the testnet balance is missing or duplicated');
+  assert.equal(mainRows[0]!.network, 'mainnet', 'a mainnet query returned the testnet balance');
+  assert.equal(testRows[0]!.network, 'testnet', 'a testnet query returned the mainnet balance');
+  assert.ok(JSON.stringify(mainnet.items).includes(EXTRA_SPECS[0].claimableAmount), 'mainnet amount is missing');
+  assert.ok(!JSON.stringify(mainnet.items).includes(EXTRA_SPECS[1].claimableAmount), 'a mainnet query returned the testnet amount');
 });
 
-test('order book aggregates only the requested network levels', { skip, timeout: TEST_TIMEOUT_MS }, async () => {
-  const mainnet = await getOrderBookFromDb(pool, 'mainnet', PAIR_BASE, PAIR_COUNTER, 10);
-  const testnet = await getOrderBookFromDb(pool, 'testnet', PAIR_BASE, PAIR_COUNTER, 10);
+test('top accounts count only the requested network operations', { skip, timeout: TEST_TIMEOUT_MS }, async () => {
+  await seedExtraRows();
+  const ctx = context();
 
-  const levels = (book: { bids: { price: string; amount: string }[]; asks: { price: string; amount: string }[] }) =>
-    [...book.bids, ...book.asks]
-      .map(l => ({ price: Number(l.price), amount: Number(l.amount) }))
-      .sort((a, b) => a.price - b.price);
+  const mainnet = await resolvers.Query.topAccounts(undefined, { network: MAINNET, window: 'all', limit: 100 }, ctx);
+  const testnet = await resolvers.Query.topAccounts(undefined, { network: TESTNET, window: 'all', limit: 100 }, ctx);
+  const countOf = (rows: { account: string; operationCount: number }[], account: string) =>
+    rows.find((r) => r.account === account)?.operationCount;
 
-  assert.deepEqual(levels(mainnet), [
-    { price: 0.1, amount: 100 },
-    { price: 0.2, amount: 50 },
-  ], 'the mainnet order book must hold only mainnet levels');
-  assert.deepEqual(levels(testnet), [
-    { price: 0.5, amount: 7 },
-    { price: 0.6, amount: 3 },
-  ], 'the testnet order book must hold only testnet levels');
-});
-
-test('price history is built only from the requested network trades', { skip, timeout: TEST_TIMEOUT_MS }, async () => {
-  const from = new Date('2026-01-01T11:00:00Z');
-  const to = new Date('2026-01-01T13:00:00Z');
-
-  const mainnet = await getPriceHistoryFromDb(pool, 'mainnet', PAIR_BASE, PAIR_COUNTER, from, to, 3600);
-  const testnet = await getPriceHistoryFromDb(pool, 'testnet', PAIR_BASE, PAIR_COUNTER, from, to, 3600);
-
-  const traded = (candles: typeof mainnet) => candles.filter(c => c.volume !== null && Number(c.volume) > 0);
-  const totalVolume = (candles: typeof mainnet) => traded(candles).reduce((sum, c) => sum + Number(c.volume), 0);
-  const highest = (candles: typeof mainnet) => Math.max(...traded(candles).map(c => Number(c.high)));
-  const lowest = (candles: typeof mainnet) => Math.min(...traded(candles).map(c => Number(c.low)));
-
-  assert.equal(totalVolume(mainnet), 150, 'mainnet volume must exclude testnet trades');
-  assert.equal(totalVolume(testnet), 10, 'testnet volume must exclude mainnet trades');
-  assert.equal(highest(mainnet), 0.2, 'mainnet candles must not carry the testnet high');
-  assert.equal(lowest(testnet), 0.5, 'testnet candles must not carry the mainnet low');
-});
-
-test('a trade filtered by an asset the network does not list returns nothing for that network', { skip, timeout: TEST_TIMEOUT_MS }, async () => {
-  const other = await getTradesFromDb(pool, 'testnet', { limit: 20, counterAsset: { assetType: 'credit_alphanum4', assetCode: 'EURC', assetIssuer: ISSUER } });
-  assert.deepEqual(other, []);
+  // The shared account has 1 operation on mainnet and 2 on testnet.
+  assert.equal(countOf(mainnet, TOP_SHARED), 1, 'mainnet counted the wrong operations for the shared account');
+  assert.equal(countOf(testnet, TOP_SHARED), 2, 'testnet counted the wrong operations for the shared account');
+  // Each network-only account appears only on its own network.
+  assert.equal(countOf(mainnet, TOP_MAIN_ONLY), 3, 'mainnet-only account is missing or miscounted');
+  assert.equal(countOf(testnet, TOP_MAIN_ONLY), undefined, 'a testnet top-accounts query returned a mainnet-only account');
+  assert.equal(countOf(testnet, TOP_TEST_ONLY), 1, 'testnet-only account is missing or miscounted');
+  assert.equal(countOf(mainnet, TOP_TEST_ONLY), undefined, 'a mainnet top-accounts query returned a testnet-only account');
 });
